@@ -3,7 +3,7 @@
 <package format="3">
   <name>vision_control</name>
   <version>0.0.0</version>
-  <description>Vision Rover Controller</description>
+  <description>Control Node</description>
   <maintainer email="sulojanrajkumar@gmail.com">sulojan</maintainer>
   <license>Apache-2.0</license>
 

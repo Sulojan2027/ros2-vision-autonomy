@@ -23,4 +23,10 @@ if(BUILD_TESTING)
   ament_lint_auto_find_test_dependencies()
 endif()
 
+add_executable(person_follower src/person_follower.cpp)
+ament_target_dependencies(person_follower rclcpp geometry_msgs vision_interfaces)
+
+install(TARGETS person_follower
+  DESTINATION lib/${PROJECT_NAME})
+
 ament_package()

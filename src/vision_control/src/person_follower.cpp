@@ -1,6 +1,9 @@
 #include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <memory>
 #include <optional>
+#include <string>
 
 #include "rclcpp/rclcpp.hpp"
 #include "geometry_msgs/msg/twist.hpp"
@@ -8,6 +11,7 @@
 
 using namespace std::chrono_literals;
 using DetectionArray = vision_interfaces::msg::DetectionArray;
+using Detection = vision_interfaces::msg::Detection;
 using Twist = geometry_msgs::msg::Twist;
 
 class PersonFollower : public rclcpp::Node
@@ -16,33 +20,29 @@ public:
   PersonFollower()
   : Node("person_follower")
   {
-    // Params
     declare_parameter<std::string>("target_class", "person");
-    declare_parameter<double>("k_angular");
-    declare_parameter<double>("k_linear");
+    declare_parameter<double>("k_angular", 1.0);
+    declare_parameter<double>("k_linear", 1.0);
     declare_parameter<double>("target_box_height", 0.6);
     declare_parameter<double>("center_deadband", 0.05);
     declare_parameter<double>("max_linear", 0.5);
     declare_parameter<double>("max_angular", 1.0);
-    declare_parameter<double>("watchdog_timeout", 10.0);
+    declare_parameter<double>("watchdog_timeout", 1.0);
 
-    // Publisher
-    cmd_pub = create_publisher<Twist>("cmd_vel", 10);
+    cmd_pub_ = create_publisher<Twist>("cmd_vel", 10);
 
-    // Subscriber
-    det_sub = create_subscription<DetectionArray>(
+    det_sub_ = create_subscription<DetectionArray>(
       "detections", 10,
-      [this](DetectionArray::ConstSharedPtr msg) { on_detections(msg);}
-    );
+      [this](DetectionArray::ConstSharedPtr msg) { on_detections(msg); });
 
-    // Timer
     watchdog_timer_ = create_timer(100ms, [this]() { watchdog_check(); });
+
+    RCLCPP_INFO(get_logger(), "Person follower ready");
   }
 
   void stop()
   {
-    geometry_msgs::msg::Twist stop_msg;
-    cmd_pub->publish(stop_msg);
+    cmd_pub_->publish(Twist());
   }
 
 private:
@@ -50,82 +50,90 @@ private:
   {
     last_detection_time_ = now();
 
-    const std::string cls_name = get_parameter("class_name").as_string();
+    const std::string target = get_parameter("target_class").as_string();
     const double k_ang = get_parameter("k_angular").as_double();
     const double k_lin = get_parameter("k_linear").as_double();
-    const double box_h = get_parameter("target_box_height").as_double();
-    const double cent_db = get_parameter("center_deadband").as_double();
+    const double box_h_target = get_parameter("target_box_height").as_double();
+    const double deadband = get_parameter("center_deadband").as_double();
     const double max_lin = get_parameter("max_linear").as_double();
     const double max_ang = get_parameter("max_angular").as_double();
 
-    // Best box
-    const vision_interfaces::msg::Detection * best =nullptr;
-    for (const auto &det: msg->detections) {
-      if (det.class_name == cls_name) {
-        if (best == nullptr || det.confidence >= best->confidence) {
-          best = &det;
-        }
+    // Pick the highest-confidence detection of the target class.
+    const Detection * best = nullptr;
+    for (const auto & det : msg->detections) {
+      if (det.class_name == target &&
+        (best == nullptr || det.confidence > best->confidence))
+      {
+        best = &det;
       }
-    // TODO: e_x from the box center, deadband, h from the box,
-    //       angular and linear commands, std::clamp both to the limits
-    //
-    // HINT (control law):
-    //  - Box coords are normalized 0..1: center x = (x_min + x_max) / 2.
-    //  - Sign check: in ROS, +angular.z turns LEFT (counter-clockwise).
-    //    A person on the left has center x < 0.5, so 0.5 - cx > 0 gives
-    //    a left turn with w = k_ang * e_x. Keep it consistent.
-    //  - Deadband: if std::abs(e_x) < cent_db, set e_x to 0.0
-    //    (std::abs for doubles comes from <cmath>).
-    //  - h = y_max - y_min. A bigger box means the person is closer, so
-    //    v = k_lin * (box_h - h) slows down as you approach and goes
-    //    negative if you're too close.
-    //  - std::clamp(v, lo, hi) needs all three args to be the SAME type.
-    //    The box fields are float32 (float), the params are double, so do
-    //    the math in double (e.g. static_cast<double>(...)) before clamping.
-    //  - Decide the lower bound for v: -max_linear (allow backing up) or
-    //    0.0 (never reverse). Angular is symmetric: [-max_angular, max_angular].
-    best->box.x_min
-    best->box.x_max
-    best->box.y_min
-    best->box.y_max
-    const double cx = (static_cast<double>(best->box.x_min) + best->box.x_max) / 2.0;
-    double e_x = 0.5 - cx;
-    
-    
+    }
 
-    // TODO: build a Twist, set linear.x and angular.z, publish it
-    //
-    // HINT (publish): default-construct a Twist (all fields are zero),
-    //  set only cmd.linear.x and cmd.angular.z, then cmd_pub->publish(cmd).
-    //  Use the same publisher name as the member you declare at the bottom
-    //  (the TODO there says cmd_pub_, the constructor uses cmd_pub).
-    //
-    // TODO: throttled log, e.g.
-    //       RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000,
-    //                            "e_x=%.2f h=%.2f v=%.2f w=%.2f", ...);
+    // Target not in this frame: stop (later this could become a search).
+    if (best == nullptr) {
+      stop();
+      RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000,
+        "No '%s' in view, stopped", target.c_str());
+      return;
+    }
+
+    // Steering: horizontal offset of the box center from the image center.
+    const double cx =
+      (static_cast<double>(best->box.x_min) + static_cast<double>(best->box.x_max)) / 2.0;
+    double e_x = 0.5 - cx;
+    if (std::abs(e_x) < deadband) {
+      e_x = 0.0;
+    }
+
+    // Distance proxy: a taller box means a closer target.
+    const double h =
+      static_cast<double>(best->box.y_max) - static_cast<double>(best->box.y_min);
+
+    double w = k_ang * e_x;
+    double v = k_lin * (box_h_target - h);
+
+    w = std::clamp(w, -max_ang, max_ang);
+    v = std::clamp(v, 0.0, max_lin);  // never reverse: the camera can't see behind
+
+    Twist cmd;
+    cmd.linear.x = v;
+    cmd.angular.z = w;
+    cmd_pub_->publish(cmd);
+
+    RCLCPP_INFO_THROTTLE(get_logger(), *get_clock(), 1000,
+      "target=%s conf=%.2f e_x=%.2f h=%.2f -> v=%.2f w=%.2f",
+      target.c_str(), best->confidence, e_x, h, v, w);
   }
 
   void watchdog_check()
   {
-    // TODO: if !last_detection_time_ (no detections yet), return
-    // TODO: double age = (now() - *last_detection_time_).seconds();
-    // TODO: if age > watchdog_timeout: stop() and a throttled RCLCPP_WARN
+    if (!last_detection_time_) {
+      return;  // no detections yet
+    }
+
+    const double age = (now() - *last_detection_time_).seconds();
+    if (age > get_parameter("watchdog_timeout").as_double()) {
+      stop();
+      RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+        "No detections for %.1f s, robot stopped by watchdog", age);
+    }
   }
 
-  // TODO: member variables:
-  //   rclcpp::Publisher<Twist>::SharedPtr cmd_pub_;
-  //   rclcpp::Subscription<DetectionArray>::SharedPtr det_sub_;
-  //   rclcpp::TimerBase::SharedPtr watchdog_timer_;
-  //   std::optional<rclcpp::Time> last_detection_time_;
+  rclcpp::Publisher<Twist>::SharedPtr cmd_pub_;
+  rclcpp::Subscription<DetectionArray>::SharedPtr det_sub_;
+  rclcpp::TimerBase::SharedPtr watchdog_timer_;
+  std::optional<rclcpp::Time> last_detection_time_;
 };
 
 int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
-  // TODO: create the node with std::make_shared<PersonFollower>()
-  // TODO: rclcpp::spin(node);
-  // TODO: best-effort stop before shutting down (see Concept 5):
-  //       if rclcpp::ok() is still true, call node->stop()
-  // TODO: rclcpp::shutdown();
+  auto node = std::make_shared<PersonFollower>();
+  rclcpp::spin(node);
+
+  if (rclcpp::ok()) {
+    node->stop();
+  }
+
+  rclcpp::shutdown();
   return 0;
 }
