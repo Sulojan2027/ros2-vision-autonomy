@@ -26,7 +26,6 @@ setup(
         'console_scripts': [
             "color_detector = vision_perception.color_detector:main",
             "yolo_detector = vision_perception.yolo_detector:main",
-            "depth_probe = vision_perception.depth_probe:main",
         ],
     },
 )
