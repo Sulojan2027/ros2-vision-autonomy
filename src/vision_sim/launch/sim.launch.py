@@ -2,8 +2,8 @@ import os
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (
-    DeclareLaunchArgument, GroupAction, IncludeLaunchDescription, SetEnvironmentVariable,
-    TimerAction,
+    AppendEnvironmentVariable, DeclareLaunchArgument, GroupAction, IncludeLaunchDescription,
+    SetEnvironmentVariable, TimerAction,
 )
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch_ros.actions import Node
@@ -18,7 +18,7 @@ def generate_launch_description():
 
     world_arg = DeclareLaunchArgument(
         "world",
-        default_value="camera_world.sdf",
+        default_value="room_world.sdf",
         description="World file name inside the package's worlds/ directory",
     )
     world_path = PathJoinSubstitution([pkg_share, "worlds", LaunchConfiguration("world")])
@@ -26,7 +26,12 @@ def generate_launch_description():
     # Set Environment variables for GPU usage
     render_offload = SetEnvironmentVariable("__NV_PRIME_RENDER_OFFLOAD", "1")
     vendor_library = SetEnvironmentVariable("__GLX_VENDOR_LIBRARY_NAME", "nvidia")
-    
+
+    # Let worlds use model://<name> for the package's own models (installed to share/.../models)
+    model_path = AppendEnvironmentVariable(
+        "GZ_SIM_RESOURCE_PATH", os.path.join(pkg_share, "models")
+    )
+
     gz_sim_launch = os.path.join(
         get_package_share_directory('ros_gz_sim'), 'launch', 'gz_sim.launch.py'
     )
@@ -67,5 +72,5 @@ def generate_launch_description():
     )
 
     return LaunchDescription([
-        world_arg, render_offload, vendor_library, gz_server, gz_gui, bridge
+        world_arg, render_offload, vendor_library, model_path, gz_server, gz_gui, bridge
     ])
